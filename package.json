@@ -1,9 +1,18 @@
 {
   "name": "vtls",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "VLESS over WebSocket relay in pure Node.js",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=18" },
-  "dependencies": { "ws": "^8.18.0" }
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "optionalDependencies": {
+    "bufferutil": "^4.0.9"
+  }
 }

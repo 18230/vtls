@@ -11,6 +11,8 @@
 //   - WebSocket 心跳，清理半死连接
 //   - 默认拒绝访问内网 / 本机地址（防止被当跳板打内网）
 //   - 优雅退出、简单连接计数日志
+//   - DNS 用 c-ares 异步解析 + TTL 缓存，不占 libuv 线程池
+//   - 可选安装 bufferutil，WebSocket 掩码运算走 C++
 
 const http = require('http');
 const net = require('net');
@@ -79,17 +81,59 @@ function isBlocked(ip) {
   return blockList.check(ip, fam === 4 ? 'ipv4' : 'ipv6');
 }
 
-// 解析域名并做内网检查；返回可连接的 IP
+// ---------- DNS：异步解析 + 内存缓存 ----------
+// dns.lookup 走 libuv 线程池（默认 4 线程），并发高时会排队；
+// dns.promises.Resolver 走 c-ares 异步，不占线程池。再加一层按 TTL 的缓存。
+const resolver = new dns.promises.Resolver({ timeout: 3000, tries: 2 });
+if (process.env.DNS_SERVERS) resolver.setServers(process.env.DNS_SERVERS.split(',').map((x) => x.trim()));
+const DNS_MIN_TTL = 30;
+const DNS_MAX_TTL = 600;
+const DNS_CACHE_MAX = 5000;
+const dnsCache = new Map(); // host -> { ips, expires }
+const dnsInflight = new Map(); // host -> Promise，合并同一域名的并发查询
+
+async function resolveHost(host) {
+  const hit = dnsCache.get(host);
+  if (hit && hit.expires > Date.now()) return hit.ips;
+  if (dnsInflight.has(host)) return dnsInflight.get(host);
+  const p = (async () => {
+    const [v4, v6] = await Promise.allSettled([
+      resolver.resolve4(host, { ttl: true }),
+      resolver.resolve6(host, { ttl: true }),
+    ]);
+    let recs = [
+      ...(v4.status === 'fulfilled' ? v4.value : []),
+      ...(v6.status === 'fulfilled' ? v6.value : []),
+    ];
+    if (!recs.length) {
+      // 兜底：/etc/hosts 等只有 lookup 能查到的情况
+      const list = await dns.promises.lookup(host, { all: true });
+      recs = list.map((x) => ({ address: x.address, ttl: DNS_MIN_TTL }));
+    }
+    const ttl = Math.min(DNS_MAX_TTL, Math.max(DNS_MIN_TTL, Math.min(...recs.map((r) => r.ttl || DNS_MIN_TTL))));
+    const ips = recs.map((r) => r.address);
+    if (dnsCache.size >= DNS_CACHE_MAX) dnsCache.delete(dnsCache.keys().next().value);
+    dnsCache.set(host, { ips, expires: Date.now() + ttl * 1000 });
+    return ips;
+  })().finally(() => dnsInflight.delete(host));
+  dnsInflight.set(host, p);
+  return p;
+}
+
+// 解析目标并做内网检查；返回可连接的 IP（优先 IPv4）
 function resolveTarget(address, cb) {
   if (net.isIP(address)) {
     return cb(isBlocked(address) ? new Error(`blocked ${address}`) : null, address);
   }
-  dns.lookup(address, { all: true }, (err, list) => {
-    if (err) return cb(err);
-    const ok = list.find((x) => !isBlocked(x.address));
-    if (!ok) return cb(new Error(`blocked ${address}`));
-    cb(null, ok.address);
-  });
+  resolveHost(address).then(
+    (ips) => {
+      const ok = ips.filter((ip) => !isBlocked(ip));
+      const pick = ok.find((ip) => net.isIPv4(ip)) || ok[0];
+      if (!pick) return cb(new Error(`blocked ${address}`));
+      cb(null, pick);
+    },
+    (err) => cb(err)
+  );
 }
 
 // ---------- VLESS 头解析 ----------

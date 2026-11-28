@@ -2,13 +2,15 @@
 
 纯 Node.js 实现的 VLESS + WebSocket 中转，用于学习和在自己的 VPS 上使用。TLS 由前面的 Caddy 或 Nginx 负责。
 
-## v2 改进
+## v2.1 改进
 - 双向背压：一端变慢时暂停另一端读取，避免内存暴涨
 - 支持 early data（客户端路径写 `/vless?ed=2048`，首包随握手发送，少一个往返）
 - TCP_NODELAY、keepalive、连接超时、空闲超时
 - WebSocket 每 30 秒心跳，清理半死连接
 - 默认拒绝转发到内网和本机地址
 - 关闭 permessage-deflate，限制单帧大小，支持优雅退出
+- DNS 改用 c-ares 异步解析（dns.promises.Resolver），不占 libuv 线程池，并按 TTL 缓存、合并并发查询
+- 可选依赖 bufferutil：WebSocket 掩码运算改由 C++ 完成，ws 会自动启用；安装失败时自动回退纯 JS。utf-8-validate 只影响文本帧，VLESS 只用二进制帧，所以不装
 
 ## 环境变量
 | 变量 | 默认值 | 说明 |
@@ -21,6 +23,7 @@
 | IDLE_TIMEOUT_MS | 300000 | 连接空闲多久后断开 |
 | ALLOW_PRIVATE | false | 是否允许转发到内网地址 |
 | LOG_LEVEL | info | 日志级别：debug、info 或 warn |
+| DNS_SERVERS | 系统默认 | 自定义 DNS，逗号分隔，例如 1.1.1.1,8.8.8.8 |
 
 ## 部署方式一：Docker Compose（推荐）
 ```bash
