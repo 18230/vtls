@@ -1,206 +1,334 @@
-// vtls - VLESS over WebSocket, pure Node.js (no xray required).//
-// Listens on $PORT, answers / and /health with "ok", and relays VLESS
-// connections that arrive as WebSocket upgrades on $WS_PATH (default /vless).
-// The node UUID comes from $UUID (or $VLESS_UUID).
+'use strict';
+// vtls - VLESS over WebSocket, pure Node.js.
 //
-// Why no xray: on hosts that run `node server.js` directly (no Docker),
-// there is no xray binary to proxy to, so server.js implements the
-// VLESS protocol itself: it checks the UUID in the header, then relays
-// TCP (and UDP, length-framed) to the requested target.
+// 监听 $PORT：/ 和 /health 返回 ok；$WS_PATH 上的 WebSocket 升级走 VLESS。
+// TLS 由前面的 Caddy / Nginx 负责，本进程只处理明文 WebSocket。
+//
+// 相比旧版的改进：
+//   - 双向背压（不会因为一端慢把内存撑爆）
+//   - 支持 Xray 风格 early data（路径带 ?ed=2048 时首包随握手发出，省一个 RTT）
+//   - TCP_NODELAY、keepalive、连接超时、空闲超时
+//   - WebSocket 心跳，清理半死连接
+//   - 默认拒绝访问内网 / 本机地址（防止被当跳板打内网）
+//   - 优雅退出、简单连接计数日志
+
 const http = require('http');
 const net = require('net');
 const dgram = require('dgram');
+const dns = require('dns');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
-function readPort(name, fallback) {
-  const value = process.env[name] || fallback;
-  const port = Number(value);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`${name} must be a valid TCP port`);
-  }  return port;
-}function parseUuid(str) {
+// ---------- 配置 ----------
+function readInt(name, fallback, min, max) {
+  const raw = process.env[name];
+  const v = raw === undefined || raw === '' ? fallback : Number(raw);
+  if (!Number.isInteger(v) || v < min || v > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}`);
+  }
+  return v;
+}
+
+function parseUuid(str) {
   const m = /^([0-9a-f]{8})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{12})$/i.exec(
     (str || '').trim()
   );
-  if (!m) return null;
-  return Buffer.from(m.slice(1).join(''), 'hex');
+  return m ? Buffer.from(m.slice(1).join(''), 'hex') : null;
 }
-const PORT = readPort('PORT', '8080');
-const WS_PATH = process.env.WS_PATH || '/vless';
-const uuid = parseUuid(process.env.UUID || process.env.VLESS_UUID || '');
-if (!uuid) {
-  throw new Error('UUID env var is missing or not a valid UUID');}
 
-// Try to parse a VLESS header from buf.
-// Returns { status: 'need-more' } | { status: 'invalid' } |
-// { status: 'ok', version, command, port, address, headerLen, payload }.
-// Header layout: version(1) + uuid(16) + addonLen(1) + addon// + command(1) + port(2) + addrType(1) + address + payload.
+const PORT = readInt('PORT', 8080, 1, 65535);
+const HOST = process.env.HOST || '0.0.0.0';
+const WS_PATH = process.env.WS_PATH || '/vless';
+const UUID = parseUuid(process.env.UUID || process.env.VLESS_UUID || '');
+const CONNECT_TIMEOUT = readInt('CONNECT_TIMEOUT_MS', 10000, 1000, 120000);
+const IDLE_TIMEOUT = readInt('IDLE_TIMEOUT_MS', 300000, 10000, 3600000);
+const ALLOW_PRIVATE = /^(1|true|yes)$/i.test(process.env.ALLOW_PRIVATE || '');
+const LOG_LEVEL = (process.env.LOG_LEVEL || 'info').toLowerCase();
+
+if (!UUID) throw new Error('UUID env var is missing or not a valid UUID');
+if (!WS_PATH.startsWith('/')) throw new Error('WS_PATH must start with /');
+
+const HIGH_WATER = 1 << 20; // 1 MiB：WebSocket 发送缓冲超过它就暂停读 TCP
+const LOW_WATER = 256 << 10; // 256 KiB：降到它以下再恢复
+const MAX_HEADER = 1024; // VLESS 头不可能更长，超出直接断开
+
+const log = {
+  debug: (...a) => LOG_LEVEL === 'debug' && console.log(new Date().toISOString(), ...a),
+  info: (...a) => LOG_LEVEL !== 'warn' && console.log(new Date().toISOString(), ...a),
+  warn: (...a) => console.warn(new Date().toISOString(), ...a),
+};
+
+// ---------- 地址过滤 ----------
+const blockList = new net.BlockList();
+[
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16], ['224.0.0.0', 4],
+  ['240.0.0.0', 4],
+].forEach(([a, p]) => blockList.addSubnet(a, p, 'ipv4'));
+[
+  ['::', 128], ['::1', 128], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8],
+].forEach(([a, p]) => blockList.addSubnet(a, p, 'ipv6'));
+
+function isBlocked(ip) {
+  if (ALLOW_PRIVATE) return false;
+  const fam = net.isIP(ip);
+  if (fam === 0) return true;
+  // IPv4-mapped IPv6，例如 ::ffff:127.0.0.1
+  const m = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+  if (m) return blockList.check(m[1], 'ipv4');
+  return blockList.check(ip, fam === 4 ? 'ipv4' : 'ipv6');
+}
+
+// 解析域名并做内网检查；返回可连接的 IP
+function resolveTarget(address, cb) {
+  if (net.isIP(address)) {
+    return cb(isBlocked(address) ? new Error(`blocked ${address}`) : null, address);
+  }
+  dns.lookup(address, { all: true }, (err, list) => {
+    if (err) return cb(err);
+    const ok = list.find((x) => !isBlocked(x.address));
+    if (!ok) return cb(new Error(`blocked ${address}`));
+    cb(null, ok.address);
+  });
+}
+
+// ---------- VLESS 头解析 ----------
+// version(1) uuid(16) addonLen(1) addon cmd(1) port(2) atyp(1) addr payload
 function tryParseHeader(buf) {
   if (buf.length < 18) return { status: 'need-more' };
-  const version = buf[0];
-  const clientUuid = buf.subarray(1, 17);
-  if (!crypto.timingSafeEqual(clientUuid, uuid)) return { status: 'invalid' };
-  const addonLen = buf[17];
-  let off = 18 + addonLen;
+  if (!crypto.timingSafeEqual(buf.subarray(1, 17), UUID)) return { status: 'invalid' };
+  let off = 18 + buf[17];
   if (buf.length < off + 4) return { status: 'need-more' };
-  const command = buf[off];
-  off += 1;  const port = buf.readUInt16BE(off);
+  const command = buf[off++];
+  const port = buf.readUInt16BE(off);
   off += 2;
-  const addrType = buf[off];
-  off += 1;
+  const atyp = buf[off++];
   let address;
-  if (addrType === 1) {
-    // IPv4
+  if (atyp === 1) {
     if (buf.length < off + 4) return { status: 'need-more' };
     address = Array.from(buf.subarray(off, off + 4)).join('.');
     off += 4;
-  } else if (addrType === 2) {
-    // Domain
+  } else if (atyp === 2) {
     if (buf.length < off + 1) return { status: 'need-more' };
-    const len = buf[off];
-    off += 1;
+    const len = buf[off++];
     if (buf.length < off + len) return { status: 'need-more' };
     address = buf.subarray(off, off + len).toString('utf8');
     off += len;
-  } else if (addrType === 3) {
-    // IPv6
+  } else if (atyp === 3) {
     if (buf.length < off + 16) return { status: 'need-more' };
     const parts = [];
     for (let i = 0; i < 16; i += 2) parts.push(buf.readUInt16BE(off + i).toString(16));
     address = parts.join(':');
     off += 16;
-  } else {    return { status: 'invalid' };
+  } else {
+    return { status: 'invalid' };
   }
-  return {    status: 'ok',
-    version,
-    command,
-    port,
-    address,
-    addrType,    headerLen: off,
-    payload: buf.subarray(off),
-  };
+  return { status: 'ok', version: buf[0], command, port, address, atyp, payload: buf.subarray(off) };
 }
-function handleConnection(ws) {
-  let state = 'header'; // 'header' | 'tcp' | 'udp'
+
+// ---------- 单个连接 ----------
+let active = 0;
+let total = 0;
+
+function handleConnection(ws, req, earlyData) {
+  active++;
+  total++;
+  const peer = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+  const raw = ws._socket; // 底层 TCP socket，用于 WS->TCP 背压
+  let state = 'header';
   let pending = Buffer.alloc(0);
   let tcp = null;
-  let udpSocket = null;
+  let udp = null;
   let udpTarget = null;
   let udpBuf = Buffer.alloc(0);
+  let tcpPaused = false;
   let closed = false;
+  let idleTimer = null;
 
-  function closeAll() {
+  function touch() {
+    if (idleTimer) idleTimer.refresh();
+  }
+  idleTimer = setTimeout(() => closeAll('idle'), IDLE_TIMEOUT);
+
+  function closeAll(reason) {
     if (closed) return;
-    closed = true;    try {
-      ws.close();
-    } catch (e) {}
+    closed = true;
+    active--;
+    clearTimeout(idleTimer);
+    if (reason) log.debug('close', peer, reason);
+    try { ws.terminate(); } catch (e) {}
     if (tcp) tcp.destroy();
-    if (udpSocket) {
-      try {
-        udpSocket.close();
-      } catch (e) {}
+    if (udp) { try { udp.close(); } catch (e) {} }
+  }
+
+  // TCP/UDP -> WS，带背压
+  function sendToWs(data) {
+    if (ws.readyState !== ws.OPEN) return;
+    touch();
+    ws.send(data, { binary: true }, (err) => {
+      if (err) return closeAll('ws send error');
+      if (tcpPaused && ws.bufferedAmount < LOW_WATER && tcp) {
+        tcpPaused = false;
+        tcp.resume();
+      }
+    });
+    if (tcp && !tcpPaused && ws.bufferedAmount > HIGH_WATER) {
+      tcpPaused = true;
+      tcp.pause();
     }
   }
 
-  // UDP datagrams inside the WS stream are length-framed:
-  // [2-byte big-endian length][datagram] repeated. Send each one to the
-  // target and keep any partial frame for the next message.
+  function startTcp(h) {
+    resolveTarget(h.address, (err, ip) => {
+      if (closed) return;
+      if (err) return closeAll(err.message);
+      tcp = net.connect({ host: ip, port: h.port });
+      tcp.setNoDelay(true);
+      tcp.setKeepAlive(true, 30000);
+      tcp.setTimeout(CONNECT_TIMEOUT, () => closeAll('connect timeout'));
+      tcp.once('connect', () => {
+        tcp.setTimeout(0);
+        log.debug('tcp', peer, '->', `${h.address}:${h.port}`);
+      });
+      // VLESS 响应头：version + addonLen(0)，可以先发，不必等连接成功
+      sendToWs(Buffer.from([h.version, 0]));
+      if (h.payload.length) tcp.write(h.payload);
+      if (pending.length) { tcp.write(pending); pending = Buffer.alloc(0); }
+      tcp.on('data', sendToWs);
+      tcp.on('drain', () => raw && raw.resume());
+      tcp.on('error', (e) => closeAll(`tcp ${e.code || e.message}`));
+      tcp.on('close', () => closeAll('tcp closed'));
+    });
+  }
+
+  // UDP 帧格式：[2 字节长度][数据] 重复
   function pumpUdp(buf) {
-    udpBuf = Buffer.concat([udpBuf, buf]);
+    udpBuf = udpBuf.length ? Buffer.concat([udpBuf, buf]) : buf;
     while (udpBuf.length >= 2) {
       const n = udpBuf.readUInt16BE(0);
       if (udpBuf.length < 2 + n) break;
       const pkt = udpBuf.subarray(2, 2 + n);
       udpBuf = udpBuf.subarray(2 + n);
-      if (n === 0 || !udpSocket || !udpTarget) continue;
-      try {
-        udpSocket.send(pkt, udpTarget.port, udpTarget.address);
-      } catch (e) {}
+      if (n && udp && udpTarget) udp.send(pkt, udpTarget.port, udpTarget.ip, () => {});
     }
-  }
-  function startTcp(h) {
-    tcp = net.connect(h.port, h.address);
-    tcp.once('connect', () => {
-      ws.send(Buffer.from([h.version, 0]));
-      if (h.payload.length > 0) tcp.write(h.payload);
-    });
-    tcp.on('data', (data) => {
-      if (ws.readyState === ws.OPEN) ws.send(data);
-    });
-    tcp.on('error', closeAll);
-    tcp.on('close', closeAll);
   }
 
   function startUdp(h) {
-    udpTarget = { port: h.port, address: h.address };
-    udpSocket = dgram.createSocket(h.addrType === 3 ? 'udp6' : 'udp4');
-    udpSocket.on('message', (msg) => {
-      if (ws.readyState === ws.OPEN) {
-        const len = Buffer.alloc(2);
+    resolveTarget(h.address, (err, ip) => {
+      if (closed) return;
+      if (err) return closeAll(err.message);
+      udpTarget = { ip, port: h.port };
+      udp = dgram.createSocket(net.isIPv6(ip) ? 'udp6' : 'udp4');
+      udp.on('message', (msg) => {
+        const len = Buffer.allocUnsafe(2);
         len.writeUInt16BE(msg.length);
-        ws.send(Buffer.concat([len, msg]));
-      }
+        sendToWs(Buffer.concat([len, msg]));
+      });
+      udp.on('error', (e) => closeAll(`udp ${e.code || e.message}`));
+      sendToWs(Buffer.from([h.version, 0]));
+      const first = pending.length ? Buffer.concat([h.payload, pending]) : h.payload;
+      pending = Buffer.alloc(0);
+      if (first.length) pumpUdp(first);
     });
-    udpSocket.on('error', closeAll);
-    ws.send(Buffer.from([h.version, 0]));
-    if (h.payload.length > 0) pumpUdp(h.payload);
   }
-  ws.on('message', (data) => {
+
+  function onData(buf) {
     if (closed) return;
-    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    touch();
     if (state === 'header') {
-      pending = Buffer.concat([pending, buf]);
+      pending = pending.length ? Buffer.concat([pending, buf]) : buf;
       const h = tryParseHeader(pending);
-      if (h.status === 'need-more') return;
-      if (h.status === 'invalid') {
-        closeAll();
+      if (h.status === 'need-more') {
+        if (pending.length > MAX_HEADER) closeAll('header too long');
         return;
       }
+      if (h.status === 'invalid') return closeAll('bad header');
       pending = Buffer.alloc(0);
-      if (h.command === 1) {
-        state = 'tcp';
-        startTcp(h);
-      } else if (h.command === 2) {
-        state = 'udp';
-        startUdp(h);
-      } else {
-        closeAll(); // MUX (0x03) is not supported
-      }
-    } else if (state === 'tcp') {      if (tcp && !tcp.destroyed) tcp.write(buf);    } else if (state === 'udp') {
+      if (h.command === 1) { state = 'tcp'; startTcp(h); }
+      else if (h.command === 2) { state = 'udp'; startUdp(h); }
+      else closeAll('unsupported command'); // 0x03 Mux 不支持
+      return;
+    }
+    if (state === 'tcp') {
+      if (!tcp) { pending = pending.length ? Buffer.concat([pending, buf]) : buf; return; }
+      if (!tcp.destroyed && !tcp.write(buf) && raw) raw.pause();
+    } else if (state === 'udp') {
+      if (!udp) { pending = pending.length ? Buffer.concat([pending, buf]) : buf; return; }
       pumpUdp(buf);
     }
-  });
+  }
 
-  ws.on('close', closeAll);
-  ws.on('error', closeAll);
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  ws.on('message', (data) => onData(Buffer.isBuffer(data) ? data : Buffer.from(data)));
+  ws.on('close', () => closeAll('ws closed'));
+  ws.on('error', (e) => closeAll(`ws ${e.message}`));
+  if (earlyData && earlyData.length) onData(earlyData);
 }
-const server = http.createServer((req, res) => {  if (req.url === '/' || req.url === '/health') {
+
+// ---------- HTTP / WebSocket 服务 ----------
+const server = http.createServer((req, res) => {
+  if (req.url === '/' || req.url === '/health') {
     res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-    res.end('ok\n');
-    return;
+    return res.end('ok\n');
   }
   res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
-  res.end('not found\n');});
+  res.end('not found\n');
+});
+server.keepAliveTimeout = 65000;
 
-const wss = new WebSocketServer({ noServer: true });
+const wss = new WebSocketServer({
+  noServer: true,
+  perMessageDeflate: false, // 压缩只会拖慢已加密的流量
+  maxPayload: 4 << 20,
+  // early data 放在 Sec-WebSocket-Protocol 里，需要原样回显
+  handleProtocols: (protocols) => (protocols.size ? protocols.values().next().value : false),
+});
+
+function decodeEarlyData(req) {
+  const proto = req.headers['sec-websocket-protocol'];
+  if (!proto || proto.includes(',')) return null;
+  try {
+    const buf = Buffer.from(proto.trim(), 'base64url');
+    return buf.length >= 18 ? buf : null;
+  } catch (e) {
+    return null;
+  }
+}
 
 server.on('upgrade', (req, socket, head) => {
   let pathname;
-  try {    pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+  try {
+    pathname = new URL(req.url, 'http://x').pathname;
   } catch (e) {
-    socket.destroy();
-    return;
+    return socket.destroy();
   }
-  if (pathname !== WS_PATH) {
-    socket.destroy();
-    return;
-  }
-  wss.handleUpgrade(req, socket, head, (ws) => {
-    wss.emit('connection', ws, req);
-  });
+  if (pathname !== WS_PATH) return socket.destroy();
+  socket.setNoDelay(true);
+  wss.handleUpgrade(req, socket, head, (ws) => handleConnection(ws, req, decodeEarlyData(req)));
 });
 
-wss.on('connection', handleConnection);server.listen(PORT, '0.0.0.0', () => {
-  console.log(`listening on ${PORT}, VLESS WS on ${WS_PATH}`);
-});
+// 心跳：30 秒没回 pong 的连接直接断开
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.isAlive) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    try { ws.ping(); } catch (e) {}
+  }
+}, 30000);
+
+const stats = setInterval(() => log.info(`active=${active} total=${total}`), 600000);
+
+server.listen(PORT, HOST, () => log.info(`listening on ${HOST}:${PORT}, VLESS WS on ${WS_PATH}`));
+
+function shutdown(sig) {
+  log.info(`${sig} received, shutting down`);
+  clearInterval(heartbeat);
+  clearInterval(stats);
+  server.close();
+  for (const ws of wss.clients) ws.terminate();
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('uncaughtException', (e) => log.warn('uncaught', e));

@@ -1,56 +1,46 @@
----
-title: vtls
-sdk: docker
-app_port: 8080
-pinned: false
----
-
 # vtls
 
-基于官方 `XTLS/Xray-core` 镜像的 Docker 部署模板，协议为 `VLESS + WebSocket`。平台负责外层 HTTPS/TLS，容器内 Xray 只监听普通 WebSocket。
+纯 Node.js 实现的 VLESS + WebSocket 中转，用于学习和在自己的 VPS 上使用。TLS 由前面的 Caddy 或 Nginx 负责。
+
+## v2 改进
+- 双向背压：一端变慢时暂停另一端读取，避免内存暴涨
+- 支持 early data（客户端路径写 `/vless?ed=2048`，首包随握手发送，少一个往返）
+- TCP_NODELAY、keepalive、连接超时、空闲超时
+- WebSocket 每 30 秒心跳，清理半死连接
+- 默认拒绝转发到内网和本机地址
+- 关闭 permessage-deflate，限制单帧大小，支持优雅退出
 
 ## 环境变量
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| PORT | 8080 | 监听端口 |
+| UUID | 无（必填） | VLESS 用户 ID |
+| WS_PATH | /vless | WebSocket 路径 |
+| HOST | 0.0.0.0 | 监听地址，单独跑时建议 127.0.0.1 |
+| CONNECT_TIMEOUT_MS | 10000 | 连接目标的超时时间 |
+| IDLE_TIMEOUT_MS | 300000 | 连接空闲多久后断开 |
+| ALLOW_PRIVATE | false | 是否允许转发到内网地址 |
+| LOG_LEVEL | info | 日志级别：debug、info 或 warn |
 
-在部署平台中配置：
-
-```text
-PORT=8080
-UUID=replace-with-your-uuid
-WS_PATH=/vless
-XRAY_PORT=10000
+## 部署方式一：Docker Compose（推荐）
+```bash
+cp .env.example .env        # 填入 UUID，可用 cat /proc/sys/kernel/random/uuid 生成
+vi Caddyfile                # 把 example.com 换成你的域名
+docker compose up -d --build
+curl https://你的域名/health  # 返回 ok 即正常
 ```
 
-UUID 建议只放在平台 Secret/环境变量中：
-
-```text
-使用部署时提供的 UUID，不要把真实 UUID 提交到公开仓库。
+## 部署方式二：systemd
+```bash
+sudo mkdir -p /opt/vtls && sudo cp server.js package.json .env /opt/vtls/
+cd /opt/vtls && sudo npm install --omit=dev
+sudo cp vtls.service /etc/systemd/system/ && sudo systemctl enable --now vtls
 ```
+这种方式需要另外配置 Caddy 或 Nginx，把域名反代到 127.0.0.1:8080，并开启 WebSocket。
 
-## Hugging Face Spaces 配置
+## 客户端
+在 `clash-template.yaml` 中把 `YOUR_DOMAIN`、`YOUR_UUID` 换成自己的值。客户端使用端口 443，并开启 `tls: true`。
 
-1. 创建 Space，SDK 选择 Docker。
-2. Visibility 可选择 Public，Hardware 选择 CPU basic。
-3. 在 Space 的 Settings 中添加 Secret/Variable：`UUID`、`WS_PATH=/vless`、`PORT=8080`、`XRAY_PORT=10000`。
-4. 部署完成后访问 `/health`，返回 `ok` 表示容器入口正常。
-
-## Render 配置
-
-1. 创建 Web Service，选择从 GitHub 仓库部署，服务名使用 `vtls-18230`。
-2. Runtime 选择 Docker，Dockerfile 路径使用 `./Dockerfile`。
-3. Plan 选择 Free 或其它需要的实例类型。
-4. Health Check Path 设置为 `/`。
-5. 添加上面的环境变量。
-6. 部署完成后记录 Render 给出的 `.onrender.com` 公网域名。
-
-## Clash/Mihomo
-
-部署完成后，把 `clash-template.yaml` 里的两处占位符替换掉：
-
-- `YOUR_RENDER_DOMAIN` 替换为平台公网域名。
-- `YOUR_UUID` 替换为你在平台 Secret/环境变量中设置的 UUID。
-
-客户端仍然使用 `port: 443` 和 `tls: true`，因为 TLS 在平台边缘处理。
-
-## 演示记录
-
-- 2026-10-09：Muse 拉取修改流程演示。本行由 Muse 在分支 `demo/muse-flow-demo` 上提交，演示用，可直接丢弃。
+## 限制
+- 不支持 Mux（command 0x03）。
+- 单个 Node 进程只用一个 CPU 核。追求极限性能时，在同一台 VPS 上直接运行 Xray-core 会更快。

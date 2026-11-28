@@ -1,0 +1,4 @@
+# 把 example.com 换成解析到这台 VPS 的域名，Caddy 会自动申请证书
+example.com {
+	reverse_proxy vtls:8080
+}

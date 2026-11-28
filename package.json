@@ -1,1 +1,9 @@
-{"dependencies":{"ws":"^8.18.0"},"description":"VLESS over WebSocket relay (pure Node.js, no xray required)","engines":{"node":">=18"},"main":"server.js","name":"vtls","scripts":{"start":"node server.js"},"version":"1.0.0"}
+{
+  "name": "vtls",
+  "version": "2.0.0",
+  "description": "VLESS over WebSocket relay in pure Node.js",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "ws": "^8.18.0" }
+}

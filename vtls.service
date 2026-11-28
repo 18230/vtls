@@ -1,0 +1,16 @@
+[Unit]
+Description=vtls VLESS-WS relay
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/vtls
+EnvironmentFile=/opt/vtls/.env
+Environment=HOST=127.0.0.1
+ExecStart=/usr/bin/node /opt/vtls/server.js
+Restart=always
+RestartSec=2
+User=nobody
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
